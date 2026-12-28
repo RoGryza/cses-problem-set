@@ -3,8 +3,8 @@
 #   cses new    -p <link|id>                           look the task up on cses.fi, create <category>/<problem>
 #                                                      from template.cpp (link as first line), with the task's examples saved as
 #                                                      in.txt/out.txt, in2.txt/out2.txt, ... (empty in.txt/out.txt if none)
-#   cses run    [-p <problem>] [in.txt]                build with sanitizers, run on the input
-#   cses test   [-p <problem>] [in.txt] [out.txt]      build, run on the input, diff against expected
+#   cses run    [-p <problem>] [in.txt]                build with sanitizers, run on stdin (or on the input file, if given)
+#   cses test   [-p <problem>] [in.txt] [out.txt]      build, run on the input (default in.txt), diff against expected
 #                                                      (out.txt defaults to the input with in -> out)
 #   cses submit [-p <problem>]                         build like CSES (-O2, no sanitizers)
 #   cses clean  [-p <problem>]                         remove the built binary
@@ -132,10 +132,14 @@ case $cmd in
     echo "$dir"
     ;;
   run)
-    in=${1:-in.txt}
-    [[ -f $dir/$in ]] || die "missing input $dir/$in"
+    in=${1:-}
+    [[ -z $in || -f $dir/$in ]] || die "missing input $dir/$in"
     build "$bin" "${DEBUG[@]}"
-    "$bin" < "$dir/$in"
+    if [[ -n $in ]]; then
+      "$bin" < "$dir/$in"
+    else
+      "$bin"
+    fi
     ;;
   test)
     in=${1:-in.txt}
