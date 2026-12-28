@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Usage:
+#   cses new    -p <link|id>                           look the task up on cses.fi, create <category>/<problem>
+#                                                      from template.cpp (link as first line), with the task's examples saved as
+#                                                      in.txt/out.txt, in2.txt/out2.txt, ... (empty in.txt/out.txt if none)
+#   cses run    [-p <problem>] [in.txt]                build with sanitizers, run on the input
+#   cses test   [-p <problem>] [in.txt] [out.txt]      build, run on the input, diff against expected
+#                                                      (out.txt defaults to the input with in -> out)
+#   cses submit [-p <problem>]                         build like CSES (-O2, no sanitizers)
+#   cses clean  [-p <problem>]                         remove the built binary
+#
+# -p is a path relative to the cpp/ directory (or absolute), or a task link / id such as
+# https://cses.fi/problemset/task/1068 or 1068, which is matched against the link on the first
+# line of the sources. It defaults to the current directory when run from inside a
+# <category>/<problem> directory. Flags go before positionals.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+here=$PWD
+cd "$root"
+
+CXX=${CXX:-g++}
+CXXFLAGS=(-std=c++20 -Wall -Wextra -Wshadow)
+DEBUG=(-g -O1 -fsanitize=address,undefined)
+
+die() { echo "$*" >&2; exit 1; }
+
+# task id from a link or bare id; empty if the argument is neither
+task_id() {
+  [[ $1 =~ ^([0-9]+)$ || $1 =~ ^https?://cses\.fi/problemset/(task|view)/([0-9]+) ]] || return 0
+  echo "${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
+}
+
+slug() {
+  sed -e "s/&amp;/and/g; s/&#0*39;//g; s/'//g; s/ü/u/g" <<< "$1" \
+    | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/_/g; s/^_+|_+$//g'
+}
+
+# save the task's examples to <dir>/in.txt, out.txt, in2.txt, out2.txt, ...; fails unless they
+# are plain input/output pairs (interactive tasks show a single transcript instead)
+fetch_examples() {
+  local id=$1 dir=$2 page n
+  page=$(curl -fsSL -m 20 "https://cses.fi/problemset/task/$id") || return 1
+  n=$(sed -n '/<h1 id="example/,/<div class="nav sidebar">/p' <<< "$page" | awk -v dir="$dir" '
+    BEGIN { RS = "</pre>" }
+    { i = index($0, "<pre>"); if (!i) next
+      t = substr($0, i + 5)
+      gsub(/&lt;/, "<", t); gsub(/&gt;/, ">", t); gsub(/&quot;/, "\"", t); gsub(/&#39;/, "\047", t); gsub(/&amp;/, "\\&", t)
+      n++; k = int((n + 1) / 2)
+      f = dir "/" (n % 2 ? "in" : "out") (k == 1 ? "" : k) ".txt"
+      printf "%s", t > f; close(f) }
+    END { print n + 0 }')
+  if (( n == 0 || n % 2 )); then
+    rm -f "$dir"/in*.txt "$dir"/out*.txt
+    return 1
+  fi
+}
+
+# <category>/<problem> whose source starts with the link for task $1
+find_by_link() {
+  local f
+  for f in */*/*.cpp; do
+    if [[ -f $f && $(head -n1 "$f") == "// https://cses.fi/problemset/task/$1" ]]; then
+      dirname "$f"
+      return
+    fi
+  done
+}
+
+cmd=${1:-}
+[[ -n $cmd ]] || die "usage: cses {new|run|test|submit|clean} [-p <category>/<problem>] [in.txt] [out.txt]"
+shift
+
+problem=
+while getopts ':p:' opt; do
+  case $opt in
+    p) problem=$OPTARG ;;
+    :) die "-$OPTARG requires an argument" ;;
+    *) die "unknown option: -$OPTARG" ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+id=$(task_id "$problem")
+if [[ $cmd == new ]]; then
+  [[ -n $id ]] || die "new: -p must be a cses.fi task link or id"
+elif [[ -n $id ]]; then
+  problem=$(find_by_link "$id")
+  [[ -n $problem ]] || die "$cmd: no problem with link https://cses.fi/problemset/task/$id here; create it with 'cses new -p $id'"
+elif [[ -z $problem ]]; then
+  # inside <root>/<category>/<problem>[/...]?
+  rel=${here#"$root"/}
+  if [[ $here != "$root"/* || $rel == scripts || $rel == scripts/* || $rel != */* ]]; then
+    die "$cmd: not inside a <category>/<problem> directory; pass -p <category>/<problem>"
+  fi
+  problem=$(cut -d/ -f1-2 <<< "$rel")
+fi
+
+if [[ $cmd == new ]]; then
+  link=https://cses.fi/problemset/task/$id
+  existing=$(find_by_link "$id")
+  [[ -z $existing ]] || die "already exists: $existing"
+  list=$(curl -fsSL -m 20 https://cses.fi/problemset/) || die "could not fetch the CSES problem list"
+  # the category is the <h2> above the task's list entry
+  entry=$(sed 's/<h2>/\n<h2>/g; s/<li class="task">/\n&/g' <<< "$list" | awk -v id="$id" '
+    /^<h2>/ { cat = $0; sub(/^<h2>/, "", cat); sub(/<\/h2>.*/, "", cat) }
+    index($0, "/problemset/task/" id "\"") { name = $0; sub(/^[^>]*><a[^>]*>/, "", name); sub(/<\/a>.*/, "", name); print cat "\t" name; exit }')
+  [[ -n $entry ]] || die "task $id not found in the CSES problem list"
+  problem=$(slug "${entry%%$'\t'*}")/$(slug "${entry#*$'\t'}")
+fi
+
+dir=${problem%/}
+name=$(basename "$dir")
+src=$dir/$name.cpp
+bin=$dir/$name
+
+# build() <output> <flags...>; skipped when the output is newer than the source and this script
+build() {
+  local out=$1
+  shift
+  [[ -x $out && $out -nt $src && $out -nt $0 ]] && return
+  "$CXX" "${CXXFLAGS[@]}" "$@" "$src" -o "$out"
+}
+
+case $cmd in
+  new)
+    [[ ! -e $src ]] || die "$src already exists"
+    mkdir -p "$dir"
+    { echo "// $link"; cat template.cpp; } > "$src"
+    fetch_examples "$id" "$dir" || echo "warning: $dir: no input/output examples extracted" >&2
+    touch "$dir/in.txt" "$dir/out.txt"
+    echo "$dir"
+    ;;
+  run)
+    in=${1:-in.txt}
+    [[ -f $dir/$in ]] || die "missing input $dir/$in"
+    build "$bin" "${DEBUG[@]}"
+    "$bin" < "$dir/$in"
+    ;;
+  test)
+    in=${1:-in.txt}
+    out=${2:-${in/#in/out}}
+    [[ -f $dir/$in ]] || die "missing input $dir/$in"
+    [[ -f $dir/$out ]] || die "missing expected output $dir/$out"
+    build "$bin" "${DEBUG[@]}"
+    actual=$(mktemp)
+    trap 'rm -f "$actual"' EXIT
+    "$bin" < "$dir/$in" > "$actual" || die "FAIL: runtime error"
+    if delta=$(diff -u -Z --label expected --label actual "$dir/$out" "$actual"); then
+      echo "PASS: $in"
+    else
+      if [[ -t 1 ]] && command -v delta > /dev/null; then
+        delta --paging=never <<< "$delta"
+      else
+        echo "$delta"
+      fi
+      die "FAIL: $in"
+    fi
+    ;;
+  submit)
+    build "$bin.submit" -O2
+    ;;
+  clean)
+    rm -f "$bin" "$bin.submit"
+    ;;
+  *)
+    die "unknown command: $cmd"
+    ;;
+esac
